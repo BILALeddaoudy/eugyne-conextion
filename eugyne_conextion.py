@@ -59,7 +59,7 @@ except ImportError as _exc:  # pragma: no cover
 
 APP_NAME = "Eugyne-Conextion"
 APP_SLUG = "eugyne-conextion"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 SECURITY_HEADERS = (
     "strict-transport-security",
     "content-security-policy",
@@ -1463,7 +1463,8 @@ class Orchestrator:
         stage_set = set(stages)
         if "fingerprint" in stage_set:
             stage_set.add("http")
-        target = self.scope.assert_in_scope(target)
+        if not target.startswith("bulk:"):
+            target = self.scope.assert_in_scope(target)
         scan_id = self.store.start_scan(target, module, self.settings.as_dict())
         self._scan_id = scan_id
         status = "completed"
@@ -2099,6 +2100,45 @@ class EugyneApp:
             self._report(sid)
         return 0 if status == "completed" else 130 if status == "interrupted" else 1
 
+    def run_hosts_file(self, path: str) -> int:
+        """Run the non-discovery stages against every host listed in a file (one per line)."""
+        file_path = Path(path).expanduser()
+        try:
+            lines = file_path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            self.console.print(f"[red]Cannot read {file_path}: {exc}[/red]")
+            return 2
+        hosts: List[str] = []
+        skipped: List[str] = []
+        for raw in lines:
+            token = raw.split("#", 1)[0].strip()
+            if not token:
+                continue
+            try:
+                host = normalize_host(token)
+            except ValueError:
+                skipped.append(f"{token} (invalid)")
+                continue
+            if not self.scope.is_in_scope(host):
+                skipped.append(f"{host} (out of scope)")
+                continue
+            if host not in hosts:
+                hosts.append(host)
+        for item in skipped:
+            self.console.print(f"[yellow]Skipped:[/yellow] {item}")
+        if not hosts:
+            self.console.print("[red]No in-scope hosts to scan.[/red]")
+            return 2
+        if len(hosts) > self.settings.max_hosts:
+            self.console.print(f"[yellow]Capping to max_hosts={self.settings.max_hosts}.[/yellow]")
+        self.console.print(f"Scanning {len(hosts)} in-scope host(s) from {file_path.name}")
+        label = f"bulk:{file_path.name}"
+        sid, status = self._run(label, ("dns", "ip", "http", "fingerprint", "tls"),
+                                "bulk", hosts=hosts)
+        if sid:
+            self._report(sid)
+        return 0 if status == "completed" else 130 if status == "interrupted" else 1
+
     def close(self) -> None:
         self.store.close()
 
@@ -2115,6 +2155,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-animation", action="store_true", help="skip the startup animation")
     parser.add_argument("--target", metavar="DOMAIN",
                         help="run full reconnaissance on an allowlisted domain, then exit")
+    parser.add_argument("--hosts-file", metavar="FILE",
+                        help="scan every in-scope host listed in FILE (one per line, # comments allowed)")
     parser.add_argument("--self-test", action="store_true",
                         help="run offline checks of scope, storage, parsing and reporting")
     return parser
@@ -2133,6 +2175,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     app = EugyneApp(console, AppPaths())
     try:
         startup_animation(console, args.no_animation or args.target is not None)
+        if args.hosts_file:
+            return app.run_hosts_file(args.hosts_file)
         if args.target:
             return app.run_cli_target(args.target)
         return app.run_menu()
