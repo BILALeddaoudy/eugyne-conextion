@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eugyne-conextion"
+version = "1.0.0"
+description = "Authorized reconnaissance and asset-intelligence tool (Rich dashboard, SQLite, default-deny scope)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Proprietary - authorized use only" }
+authors = [{ name = "BILALeddaoudy" }]
+keywords = ["reconnaissance", "osint", "dns", "tls", "security", "kali"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Security",
+    "Environment :: Console",
+]
+dependencies = [
+    "rich>=13.0",
+    "requests>=2.31",
+    "beautifulsoup4>=4.12",
+    "dnspython>=2.4",
+    "cryptography>=42.0",
+    "pyfiglet>=1.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/BILALeddaoudy/eugyne-conextion"
+Repository = "https://github.com/BILALeddaoudy/eugyne-conextion"
+
+[project.scripts]
+eugyne-conextion = "eugyne_conextion:main_entry"
+
+[tool.setuptools]
+py-modules = ["eugyne_conextion"]
