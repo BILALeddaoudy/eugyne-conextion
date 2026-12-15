@@ -59,7 +59,7 @@ except ImportError as _exc:  # pragma: no cover
 
 APP_NAME = "Eugyne-Conextion"
 APP_SLUG = "eugyne-conextion"
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 SECURITY_HEADERS = (
     "strict-transport-security",
     "content-security-policy",
@@ -265,6 +265,7 @@ class Settings:
 
     FIELDS = {
         "delay": (2.0, 0.5, 30.0),
+        "delay_max": (2.0, 0.5, 30.0),
         "concurrency": (2, 1, 5),
         "timeout": (12.0, 3.0, 60.0),
         "max_wordlist": (50, 1, 500),
@@ -289,6 +290,8 @@ class Settings:
             value = getattr(self, name)
             value = type(_default)(value)
             setattr(self, name, max(lo, min(hi, value)))
+        if self.delay_max < self.delay:
+            self.delay_max = self.delay
 
     def as_dict(self) -> Dict[str, Any]:
         data = {name: getattr(self, name) for name in self.FIELDS}
@@ -427,16 +430,18 @@ class ScopeManager:
 class RateLimiter:
     """Global spacing between outbound requests (default 2 seconds)."""
 
-    def __init__(self, delay: float) -> None:
-        self.delay = delay
+    def __init__(self, delay_min: float, delay_max: Optional[float] = None) -> None:
+        self.delay_min = delay_min
+        self.delay_max = delay_max if delay_max is not None else delay_min
         self._lock = threading.Lock()
         self._next_slot = 0.0
 
     def wait(self, stop: Optional[threading.Event] = None) -> None:
+        interval = random.uniform(self.delay_min, self.delay_max) if self.delay_max > self.delay_min else self.delay_min
         with self._lock:
             now = time.monotonic()
             slot = max(now, self._next_slot)
-            self._next_slot = slot + self.delay
+            self._next_slot = slot + interval
         pause = slot - now
         if pause > 0:
             if stop is not None:
@@ -497,7 +502,7 @@ class NetContext:
         self.settings = settings
         self.stop = stop
         self.state = state
-        self.limiter = RateLimiter(settings.delay)
+        self.limiter = RateLimiter(settings.delay, settings.delay_max)
 
     def new_session(self) -> requests.Session:
         session = requests.Session()
@@ -1475,6 +1480,73 @@ class Orchestrator:
         with self.state._lock:
             self.state.done += 1
 
+    def _process_url(self, url: str, fingerprint_on: bool, scan_id: int) -> None:
+        if self.stop.is_set():
+            return
+        host = urlsplit(url).hostname or url
+        self.state.set_current(url)
+        res = self._guard(host, "url", lambda: self.http._fetch(url, host))
+        if res is None:
+            return
+        self.store.add_http(scan_id, res)
+        self.state.bump("http")
+        if res["blocked"]:
+            self.state.bump("blocked")
+            self._event("blocked", f"{url}: {res['error']}")
+        if fingerprint_on and res["status_code"] is not None:
+            techs = self._guard(host, "fingerprint",
+                                lambda: self.fingerprint.analyze(res["headers"], res["body"])) or []
+            for tech in techs:
+                self.store.add_tech(scan_id, host, tech)
+                self.state.bump("technologies")
+        with self.state._lock:
+            self.state.done += 1
+
+    def run_urls(self, urls: List[str], fingerprint_on: bool = True) -> Tuple[int, str]:
+        """Fetch each direct URL. Every URL is validated against scope before any request."""
+        valid: List[str] = []
+        for url in urls:
+            ok, reason = self.scope.validate_url(url)
+            if ok:
+                if url not in valid:
+                    valid.append(url)
+            else:
+                self.state.bump("blocked")
+                self.state.log("blocked", f"{url}: {reason}")
+        label = f"urls:{len(valid)}"
+        scan_id = self.store.start_scan(label, "urls", self.settings.as_dict())
+        self._scan_id = scan_id
+        status = "completed"
+        pool = cf.ThreadPoolExecutor(max_workers=self.settings.concurrency)
+        try:
+            for url in valid:
+                host = urlsplit(url).hostname or url
+                self.store.add_asset(scan_id, "domain" if not is_ip(host) else "ip", host)
+            hosts_for_total = valid[: self.settings.max_hosts]
+            with self.state._lock:
+                self.state.total = len(hosts_for_total)
+                self.state.done = 0
+            futures = {pool.submit(self._process_url, u, fingerprint_on, scan_id): u
+                       for u in hosts_for_total}
+            for fut in cf.as_completed(futures):
+                exc = fut.exception()
+                if exc and not isinstance(exc, ScanInterrupted):
+                    self._event("error", f"{futures[fut]}: {exc}")
+            if self.stop.is_set():
+                status = "interrupted"
+            else:
+                AssetCorrelation(self.store).run(scan_id)
+        except KeyboardInterrupt:
+            self.stop.set()
+            status = "interrupted"
+        except Exception as exc:
+            status = "failed"
+            self._event("error", f"scan failed: {type(exc).__name__}: {exc}")
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+            self.store.finish_scan(scan_id, status)
+        return scan_id, status
+
     def run(self, target: str, stages: Iterable[str], module: str,
             hosts: Optional[List[str]] = None) -> Tuple[int, str]:
         stage_set = set(stages)
@@ -1980,6 +2052,10 @@ class EugyneApp:
                                              r["rdns"]] for r in rows]))
 
     def http_analysis(self) -> None:
+        mode = Prompt.ask("Mode: 1 = one host, 2 = paste many direct URLs", choices=["1", "2"], default="1")
+        if mode == "2":
+            self.http_urls()
+            return
         host = self._prompt_host("Host")
         if host is None:
             return
@@ -1992,6 +2068,43 @@ class EugyneApp:
                 [[r["scheme"], r["status_code"] or r["error"], r["final_url"], r["response_ms"],
                   r["size_bytes"], r["server"], r["title"], "yes" if r["api_detected"] else "no"]
                  for r in rows]))
+
+    def http_urls(self) -> None:
+        self.console.print(Panel("Paste direct URLs, one per line (https://... or http://...). "
+                                 "Empty line to finish. Out-of-scope URLs are refused.",
+                                 border_style="cyan"))
+        urls: List[str] = []
+        while True:
+            line = input().strip()
+            if not line:
+                break
+            urls.append(line)
+        if not urls:
+            self.console.print("[yellow]No URLs entered.[/yellow]")
+            return
+        orch = Orchestrator(self.settings, self.scope, self.store)
+        result: Dict[str, Any] = {}
+        worker = threading.Thread(target=lambda: result.update(
+            zip(("sid", "status"), orch.run_urls(urls))), daemon=True)
+        with Live(console=self.console, refresh_per_second=4, transient=False,
+                  get_renderable=lambda: render_scan_view(orch.state, "direct URLs", "urls")):
+            worker.start()
+            try:
+                while worker.is_alive():
+                    worker.join(0.25)
+            except KeyboardInterrupt:
+                orch.request_stop()
+                worker.join(15)
+        sid, status = result.get("sid"), result.get("status", "failed")
+        self.console.print(f"Scan #{sid} finished: {status}")
+        if sid:
+            rows = self.store.scan_rows("http_results", sid)
+            self.console.print(self._table(
+                f"Direct URLs (scan #{sid})",
+                ["URL", "Status", "Final URL", "ms", "Bytes", "Server", "Title", "Error"],
+                [[r["url"], r["status_code"], r["final_url"], r["response_ms"], r["size_bytes"],
+                  r["server"], r["title"], r["error"]] for r in rows]))
+            self._report(sid)
 
     def fingerprint(self) -> None:
         host = self._prompt_host("Host")
@@ -2065,7 +2178,7 @@ class EugyneApp:
         while True:
             s = self.settings
             self.console.print(self._table("Settings", ["Key", "Value"], [
-                ["delay (s)", s.delay], ["concurrency", s.concurrency],
+                ["delay range (s)", f"{s.delay} – {s.delay_max}"], ["concurrency", s.concurrency],
                 ["timeout (s)", s.timeout], ["active wordlist", s.active_wordlist],
                 ["wordlist path", s.wordlist_path or "(built-in)"],
                 ["max wordlist labels", s.max_wordlist], ["max hosts", s.max_hosts],
@@ -2073,14 +2186,15 @@ class EugyneApp:
                 ["denylist", ", ".join(self.scope.deny) or "(empty)"],
                 ["config", str(self.paths.config_file)], ["scope file", str(self.paths.scope_file)],
             ]))
-            opt = Prompt.ask("1 delay  2 concurrency  3 timeout  4 toggle wordlist  5 wordlist path  "
+            opt = Prompt.ask("1 delay range  2 concurrency  3 timeout  4 toggle wordlist  5 wordlist path  "
                              "6 max wordlist  7 add allow  8 remove allow  9 add deny  10 remove deny  0 back",
                              default="0")
             if opt == "0":
                 return
             try:
                 if opt == "1":
-                    s.delay = float(Prompt.ask("Delay seconds (0.5–30)", default=str(s.delay)))
+                    s.delay = float(Prompt.ask("Minimum delay seconds (0.5–30)", default=str(s.delay)))
+                    s.delay_max = float(Prompt.ask("Maximum delay seconds (≥ minimum)", default=str(s.delay_max)))
                 elif opt == "2":
                     s.concurrency = int(Prompt.ask("Concurrency (1–5)", default=str(s.concurrency)))
                 elif opt == "3":
