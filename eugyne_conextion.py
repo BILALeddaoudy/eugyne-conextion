@@ -59,7 +59,7 @@ except ImportError as _exc:  # pragma: no cover
 
 APP_NAME = "Eugyne-Conextion"
 APP_SLUG = "eugyne-conextion"
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 SECURITY_HEADERS = (
     "strict-transport-security",
     "content-security-policy",
@@ -1622,41 +1622,87 @@ def _gradient(index: int, total: int) -> str:
     return "#%02x%02x%02x" % tuple(rgb)
 
 
+PARTICLES = "·.:*+'`"
+
+
+def _art_frame(art: List[str], progress: float, sweep_row: int, glitch: float) -> Group:
+    """One frame: particles converge into the art, a white scan line sweeps down."""
+    rows: List[Text] = []
+    total = len(art)
+    for r, line in enumerate(art):
+        text = Text(no_wrap=True)
+        base = _gradient(r, total)
+        for ch in line:
+            if ch == " ":
+                if random.random() < 0.10 * (1 - progress):
+                    text.append(random.choice(PARTICLES), style=f"dim {base}")
+                else:
+                    text.append(" ")
+                continue
+            if random.random() > progress:
+                text.append(random.choice(PARTICLES), style=f"bold {base}")
+                continue
+            if glitch and random.random() < glitch:
+                ch = random.choice("░▒▓")
+            style = "bold #ffffff" if r == sweep_row else f"bold {base}"
+            text.append(ch, style=style)
+        rows.append(text)
+    return Group(*rows)
+
+
 def startup_animation(console: Console, no_animation: bool) -> None:
     width, height = shutil.get_terminal_size((80, 24))
     art = fit_art(ANIME_ART, width, height)
     if art is None:
         art = [ln.rstrip() for ln in FALLBACK_ART.strip("\n").splitlines()]
+    try:
+        title_lines = pyfiglet.figlet_format("EUGYNE", font="slant").rstrip("\n").splitlines()
+    except Exception:
+        title_lines = [APP_NAME]
+    hud_text = f"[ SYSTEM ONLINE ]  {APP_NAME} v{VERSION}  //  authorized recon only"
+
     if no_animation or not console.is_terminal:
         for ln in art:
             console.print(Text(ln, style="bold cyan"))
-        title = pyfiglet.figlet_format("EUGYNE", font="slant")
-        console.print(Text(title, style="bold green"))
+        for ln in title_lines:
+            console.print(Text(ln, style="bold green"))
+        console.print(Text(hud_text, style="bold cyan"))
         return
-    shown: List[Text] = []
-    with Live(console=console, refresh_per_second=40, transient=False) as live:
-        for i, line in enumerate(art):
-            shown.append(Text(line, style=f"bold {_gradient(i, len(art))}"))
-            live.update(Group(*shown))
+
+    def title_group(reveal: float) -> Group:
+        longest = max((len(ln) for ln in title_lines), default=0)
+        cut = int(longest * reveal)
+        return Group(*[Text(ln[:cut], style="bold green", no_wrap=True) for ln in title_lines])
+
+    def hud(chars: int, cursor: bool) -> Text:
+        shown = hud_text[:chars]
+        return Text(shown + ("█" if cursor else ""), style="bold #00ff88", no_wrap=True)
+
+    frame_delay = 0.035
+    with Live(console=console, refresh_per_second=30, transient=False) as live:
+        # 1) particles assemble into the bird
+        steps = 40
+        for i in range(steps + 1):
+            live.update(_art_frame(art, i / steps, -1, 0.0))
+            time.sleep(frame_delay)
+        # 2) white scan line sweeps top to bottom
+        for row in range(len(art)):
+            live.update(_art_frame(art, 1.0, row, 0.0))
             time.sleep(0.03)
-        for _ in range(6):  # subtle shimmer: flicker a few glyphs
-            glitched = []
-            for i, line in enumerate(art):
-                chars = list(line)
-                for j, ch in enumerate(chars):
-                    if ch != " " and random.random() < 0.02:
-                        chars[j] = random.choice("░▒▓")
-                glitched.append(Text("".join(chars), style=f"bold {_gradient(i, len(art))}"))
-            live.update(Group(*glitched))
+        # 3) short glitch burst
+        for _ in range(8):
+            live.update(_art_frame(art, 1.0, -1, 0.04))
             time.sleep(0.05)
-        live.update(Group(*[Text(ln, style=f"bold {_gradient(i, len(art))}")
-                            for i, ln in enumerate(art)]))
-    try:
-        title = pyfiglet.figlet_format("EUGYNE", font="slant")
-    except Exception:
-        title = APP_NAME
-    console.print(Text(title, style="bold green"))
-    console.print(Text(f"{APP_NAME} v{VERSION} — authorized reconnaissance", style="cyan"))
+        # 4) title reveals, then the HUD line types out
+        for i in range(1, 16):
+            live.update(Group(_art_frame(art, 1.0, -1, 0.0), title_group(i / 15)))
+            time.sleep(0.04)
+        for n in range(1, len(hud_text) + 1):
+            live.update(Group(_art_frame(art, 1.0, -1, 0.0), title_group(1.0),
+                              hud(n, cursor=True)))
+            time.sleep(0.02)
+        live.update(Group(_art_frame(art, 1.0, -1, 0.0), title_group(1.0), hud(len(hud_text), cursor=False)))
+    console.print()
 
 
 # ---------------------------------------------------------------------------
