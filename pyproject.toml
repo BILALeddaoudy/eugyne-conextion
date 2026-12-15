@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eugyne-conextion"
-version = "1.0.4"
+version = "1.0.5"
 description = "Authorized reconnaissance and asset-intelligence tool (Rich dashboard, SQLite, default-deny scope)."
 readme = "README.md"
 requires-python = ">=3.10"

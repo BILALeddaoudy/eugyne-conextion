@@ -59,7 +59,7 @@ except ImportError as _exc:  # pragma: no cover
 
 APP_NAME = "Eugyne-Conextion"
 APP_SLUG = "eugyne-conextion"
-VERSION = "1.0.4"
+VERSION = "1.0.5"
 SECURITY_HEADERS = (
     "strict-transport-security",
     "content-security-policy",
@@ -1480,54 +1480,73 @@ class Orchestrator:
         with self.state._lock:
             self.state.done += 1
 
-    def _process_url(self, url: str, fingerprint_on: bool, scan_id: int) -> None:
+    def _record_refused(self, scan_id: int, entry: str, host: str, reason: str) -> None:
+        res = {"host": host, "scheme": None, "url": entry, "final_url": None,
+               "status_code": None, "redirect_chain": [], "error": f"refused: {reason}"}
+        self.store.add_http(scan_id, res)
+        self.store.add_event(scan_id, "blocked", f"{entry}: {reason}")
+        self.state.bump("blocked")
+        self.state.log("blocked", f"{entry}: {reason}")
+
+    def _process_entry(self, entry: str, fingerprint_on: bool, scan_id: int) -> None:
+        """Fetch one entry. Full URL -> that URL only. Bare host -> https first, then http."""
         if self.stop.is_set():
             return
-        host = urlsplit(url).hostname or url
-        self.state.set_current(url)
-        res = self._guard(host, "url", lambda: self.http._fetch(url, host))
-        if res is None:
-            return
-        self.store.add_http(scan_id, res)
-        self.state.bump("http")
-        if res["blocked"]:
-            self.state.bump("blocked")
-            self._event("blocked", f"{url}: {res['error']}")
-        if fingerprint_on and res["status_code"] is not None:
-            techs = self._guard(host, "fingerprint",
-                                lambda: self.fingerprint.analyze(res["headers"], res["body"])) or []
-            for tech in techs:
-                self.store.add_tech(scan_id, host, tech)
-                self.state.bump("technologies")
+        self.state.set_current(entry)
+        if "://" in entry:
+            host = urlsplit(entry).hostname or entry
+            results = self._guard(host, "url", lambda: [self.http._fetch(entry, host)]) or []
+        else:
+            host = entry
+            results = self._guard(host, "probe", lambda: self.http.probe(host)) or []
+        for res in results:
+            self.store.add_http(scan_id, res)
+            self.state.bump("http")
+            if res["blocked"]:
+                self.state.bump("blocked")
+                self._event("blocked", f"{entry}: {res['error']}")
+        if fingerprint_on:
+            ok = next((r for r in results if r["status_code"] is not None), None)
+            if ok is not None:
+                techs = self._guard(host, "fingerprint",
+                                    lambda: self.fingerprint.analyze(ok["headers"], ok["body"])) or []
+                for tech in techs:
+                    self.store.add_tech(scan_id, host, tech)
+                    self.state.bump("technologies")
         with self.state._lock:
             self.state.done += 1
 
-    def run_urls(self, urls: List[str], fingerprint_on: bool = True) -> Tuple[int, str]:
-        """Fetch each direct URL. Every URL is validated against scope before any request."""
-        valid: List[str] = []
-        for url in urls:
-            ok, reason = self.scope.validate_url(url)
-            if ok:
-                if url not in valid:
-                    valid.append(url)
-            else:
-                self.state.bump("blocked")
-                self.state.log("blocked", f"{url}: {reason}")
-        label = f"urls:{len(valid)}"
-        scan_id = self.store.start_scan(label, "urls", self.settings.as_dict())
+    def run_urls(self, entries: List[str], fingerprint_on: bool = True) -> Tuple[int, str]:
+        """Scan a mixed list of full URLs and bare hosts. Every entry is scope-checked first.
+        Refused entries are still stored, so every line in the input gets a result row."""
+        scan_id = self.store.start_scan(f"urls:{len(entries)}", "urls", self.settings.as_dict())
         self._scan_id = scan_id
         status = "completed"
         pool = cf.ThreadPoolExecutor(max_workers=self.settings.concurrency)
         try:
-            for url in valid:
-                host = urlsplit(url).hostname or url
-                self.store.add_asset(scan_id, "domain" if not is_ip(host) else "ip", host)
-            hosts_for_total = valid[: self.settings.max_hosts]
+            ready: List[str] = []
+            for entry in entries:
+                if "://" in entry:
+                    ok, reason = self.scope.validate_url(entry)
+                    host = urlsplit(entry).hostname or ""
+                else:
+                    try:
+                        host = normalize_host(entry)
+                        ok = self.scope.is_in_scope(host)
+                        reason = "out of scope (default-deny)"
+                    except ValueError:
+                        host, ok, reason = entry, False, "invalid host"
+                if not ok:
+                    self._record_refused(scan_id, entry, host or entry, reason)
+                    continue
+                if entry not in ready:
+                    ready.append(entry)
+                    self.store.add_asset(scan_id, "ip" if is_ip(host) else "domain", host)
+            ready = ready[: self.settings.max_hosts]
             with self.state._lock:
-                self.state.total = len(hosts_for_total)
+                self.state.total = len(ready)
                 self.state.done = 0
-            futures = {pool.submit(self._process_url, u, fingerprint_on, scan_id): u
-                       for u in hosts_for_total}
+            futures = {pool.submit(self._process_entry, e, fingerprint_on, scan_id): e for e in ready}
             for fut in cf.as_completed(futures):
                 exc = fut.exception()
                 if exc and not isinstance(exc, ScanInterrupted):
@@ -2069,25 +2088,52 @@ class EugyneApp:
                   r["size_bytes"], r["server"], r["title"], "yes" if r["api_detected"] else "no"]
                  for r in rows]))
 
+    @staticmethod
+    def parse_entries(text: str) -> List[str]:
+        """Split pasted text on any whitespace, comma or semicolon; strip junk around links."""
+        out: List[str] = []
+        for token in re.split(r"[\s,;]+", text):
+            token = token.strip().strip("'\"<>()[]{}`").rstrip(".")
+            if not token:
+                continue
+            if token not in out:
+                out.append(token)
+        return out
+
     def http_urls(self) -> None:
-        self.console.print(Panel("Paste direct URLs, one per line (https://... or http://...). "
-                                 "Empty line to finish. Out-of-scope URLs are refused.",
-                                 border_style="cyan"))
-        urls: List[str] = []
+        self.console.print(Panel(
+            "Paste links in any layout: one per line, or separated by spaces/commas.\n"
+            "Scheme is optional: without it, https is tried first, then http.\n"
+            "Finish with a line 'done' or two empty lines. Out-of-scope entries are reported, not fetched.",
+            border_style="cyan"))
+        lines: List[str] = []
+        blanks = 0
         while True:
-            line = input().strip()
-            if not line:
+            try:
+                line = input()
+            except EOFError:
                 break
-            urls.append(line)
-        if not urls:
-            self.console.print("[yellow]No URLs entered.[/yellow]")
+            s = line.strip()
+            if s.lower() in ("done", "fin", "end"):
+                break
+            if not s:
+                blanks += 1
+                if blanks >= 2:
+                    break
+                continue
+            blanks = 0
+            lines.append(s)
+        entries = self.parse_entries("\n".join(lines))
+        if not entries:
+            self.console.print("[yellow]No entries found.[/yellow]")
             return
+        self.console.print(f"Parsed {len(entries)} unique entr{'y' if len(entries) == 1 else 'ies'}.")
         orch = Orchestrator(self.settings, self.scope, self.store)
         result: Dict[str, Any] = {}
         worker = threading.Thread(target=lambda: result.update(
-            zip(("sid", "status"), orch.run_urls(urls))), daemon=True)
+            zip(("sid", "status"), orch.run_urls(entries))), daemon=True)
         with Live(console=self.console, refresh_per_second=4, transient=False,
-                  get_renderable=lambda: render_scan_view(orch.state, "direct URLs", "urls")):
+                  get_renderable=lambda: render_scan_view(orch.state, "pasted list", "urls")):
             worker.start()
             try:
                 while worker.is_alive():
@@ -2100,10 +2146,10 @@ class EugyneApp:
         if sid:
             rows = self.store.scan_rows("http_results", sid)
             self.console.print(self._table(
-                f"Direct URLs (scan #{sid})",
-                ["URL", "Status", "Final URL", "ms", "Bytes", "Server", "Title", "Error"],
-                [[r["url"], r["status_code"], r["final_url"], r["response_ms"], r["size_bytes"],
-                  r["server"], r["title"], r["error"]] for r in rows]))
+                f"Results per entry (scan #{sid})",
+                ["Entry", "Scheme", "Status", "Final URL", "ms", "Server", "Title", "Note"],
+                [[r["url"], r["scheme"] or "-", r["status_code"] or "-", r["final_url"] or "-",
+                  r["response_ms"], r["server"], r["title"], r["error"] or ""] for r in rows]))
             self._report(sid)
 
     def fingerprint(self) -> None:
